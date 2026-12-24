@@ -21,11 +21,14 @@ mod connection;
 mod exec;
 mod forward;
 mod host_key;
+mod managed;
 mod output;
 mod paths;
+mod relay;
 mod server;
 mod sftp;
 mod shell;
+mod terminal;
 #[cfg(test)]
 mod testing;
 

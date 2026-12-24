@@ -286,7 +286,7 @@ impl HostKeyPolicy {
         }
         if !known_algorithms.is_empty() {
             return Verdict::Refused(format!(
-                "The server's host key does not match the key {} lists for {name} ({}). The server may have been reinstalled, or the connection may be intercepted.",
+                "The server's host key does not match the key {} lists for {name} ({}). The server may have been reinstalled, or the connection may be intercepted. Once the new key is confirmed another way, pass it as host_key_fingerprint instead of known_hosts_file.",
                 path.display(),
                 known_algorithms.join(", ")
             ));

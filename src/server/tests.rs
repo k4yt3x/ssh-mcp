@@ -3,6 +3,7 @@
 
 use std::time::Duration;
 
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use rmcp::{RoleClient, ServiceExt, model::CallToolRequestParams, service::RunningService};
 use russh::keys::ssh_key::HashAlg;
 use serde_json::{Value, json};
@@ -630,11 +631,9 @@ async fn a_connection_through_a_jump_host_works_and_ends_with_it() {
     assert!(is_error && text.contains("No open connection"), "{text}");
 }
 
-/// A harness connected to a real OpenSSH server, or `None` when `sshd` cannot run here.
-async fn sshd_connection() -> Option<(Sshd, Harness, String)> {
-    let sshd = Sshd::start().await?;
-    let harness = Harness::start(ALL_FEATURES).await;
-    let token = harness
+/// Connect to `sshd` and return the token.
+async fn sshd_token(harness: &Harness, sshd: &Sshd) -> String {
+    harness
         .connect(json!({
             "host": "127.0.0.1",
             "port": sshd.port,
@@ -642,7 +641,14 @@ async fn sshd_connection() -> Option<(Sshd, Harness, String)> {
             "private_key_file": sshd.client_key_file.display().to_string(),
             "host_key_fingerprint": sshd.host_key.fingerprint(HashAlg::Sha256).to_string(),
         }))
-        .await;
+        .await
+}
+
+/// A harness connected to a real OpenSSH server, or `None` when `sshd` cannot run here.
+async fn sshd_connection() -> Option<(Sshd, Harness, String)> {
+    let sshd = Sshd::start().await?;
+    let harness = Harness::start(ALL_FEATURES).await;
+    let token = sshd_token(&harness, &sshd).await;
     Some((sshd, harness, token))
 }
 
@@ -653,6 +659,12 @@ async fn terminal_connection() -> (TestServer, Harness, String) {
     let harness = Harness::start(ALL_FEATURES).await;
     let token = password_connection(&harness, &server).await;
     (server, harness, token)
+}
+
+/// `text` with one space between its words, however a tool lines them up.
+#[cfg(unix)]
+fn words(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Whether a program is installed in one of the usual folders.
@@ -1238,6 +1250,364 @@ async fn a_password_accepted_with_more_required_continues_with_the_key() {
         text.contains("Logged in with: password + publickey"),
         "{text}"
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_result_shows_its_own_commands_output_after_a_long_one() {
+    let (_server, harness, token) = terminal_connection().await;
+    harness
+        .ok("shell_open", json!({"connection": token, "command": "sh"}))
+        .await;
+    let run = |command: &str, limit: usize| {
+        harness.ok(
+            "shell_run",
+            json!({"connection": token, "shell": 1, "command": command, "max_output_bytes": limit}),
+        )
+    };
+    let text = run("seq 1 100000; echo BUILD_FINISHED", 300).await;
+    assert!(text.contains("]\n1\n2\n"), "{text}");
+    assert!(text.ends_with("\nBUILD_FINISHED"), "{text}");
+    let text = run("echo NEXT", 100).await;
+    assert!(text.ends_with("at the prompt]\nNEXT"), "{text}");
+
+    // The header says that the pattern matched, though the match is not in the first bytes.
+    let text = harness
+        .ok("shell_run", json!({"connection": token, "shell": 1, "command": "seq 1 10000; echo SERVER_READY; sleep 2; echo later", "wait_seconds": 0}))
+        .await;
+    assert!(text.contains("is still running"), "{text}");
+    let text = harness
+        .ok("shell_read", json!({"connection": token, "shell": 1, "until": "SERVER_\\w+", "wait_seconds": 10, "max_output_bytes": 50}))
+        .await;
+    assert!(text.contains("until matched \"SERVER_READY\""), "{text}");
+    let text = harness
+        .ok(
+            "shell_read",
+            json!({"connection": token, "shell": 1, "from": "latest", "max_output_bytes": 50}),
+        )
+        .await;
+    assert!(text.contains("SERVER_READY"), "{text}");
+    let text = harness
+        .ok(
+            "shell_read",
+            json!({"connection": token, "shell": 1, "until": "never", "wait_seconds": 0.2}),
+        )
+        .await;
+    assert!(
+        text.contains("until did not match; wait_seconds ran out after 0.2s"),
+        "{text}"
+    );
+    let text = harness
+        .ok(
+            "shell_read",
+            json!({"connection": token, "shell": 1, "wait_seconds": 10}),
+        )
+        .await;
+    assert!(text.ends_with("at the prompt]\nlater"), "{text}");
+
+    let status = harness
+        .ok("connection_status", json!({"connection": token}))
+        .await;
+    assert!(status.contains("Channels: 1 shell\n"), "{status}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_newline_in_typed_text_presses_enter() {
+    let (_server, harness, token) = terminal_connection().await;
+    harness
+        .ok("shell_open", json!({"connection": token, "command": "sh"}))
+        .await;
+    // Without the terminal's translation the program sees what was sent: a carriage return is what
+    // the enter key sends, and all a Windows console takes for it.
+    harness
+        .ok("shell_run", json!({"connection": token, "shell": 1, "command": "stty raw; echo ready; dd bs=1 count=6 2>/dev/null | od -An -c; stty sane -echo", "wait_seconds": 0}))
+        .await;
+    harness
+        .ok(
+            "shell_read",
+            json!({"connection": token, "shell": 1, "until": "ready", "wait_seconds": 10}),
+        )
+        .await;
+    let text = harness
+        .ok("shell_send", json!({"connection": token, "shell": 1, "text": "a\nb\r\nc\n", "until": "c", "wait_seconds": 10}))
+        .await;
+    assert!(words(&text).contains("a \\r b \\r c \\r"), "{text}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_program_that_asks_about_the_terminal_does_not_wait_for_an_answer() {
+    let (_server, harness, token) = terminal_connection().await;
+    harness
+        .ok("shell_open", json!({"connection": token, "command": "sh"}))
+        .await;
+    // Reads the four bytes of the answer to a status request, as nvim does at startup.
+    let ask = "stty raw; printf '\\033[5n'; answer=$(dd bs=1 count=4 2>/dev/null | od -An -c); stty sane -echo; echo \"answer:$answer\"";
+    let text = harness
+        .ok(
+            "shell_run",
+            json!({"connection": token, "shell": 1, "command": ask, "wait_seconds": 10}),
+        )
+        .await;
+    assert!(words(&text).contains("033 [ 0 n"), "{text}");
+    // Nobody reads this answer, and the next command must not start with it.
+    harness
+        .ok(
+            "shell_run",
+            json!({"connection": token, "shell": 1, "command": "printf '\\033[6n'; sleep 0.2"}),
+        )
+        .await;
+    let text = harness
+        .ok(
+            "shell_run",
+            json!({"connection": token, "shell": 1, "command": "echo clean"}),
+        )
+        .await;
+    assert!(text.ends_with("at the prompt]\nclean"), "{text}");
+}
+
+#[tokio::test]
+async fn a_call_cut_off_by_the_connection_ending_says_so() {
+    let server = TestServer::start(password_server_logins()).await;
+    let harness = Harness::start(ALL_FEATURES).await;
+    let token = password_connection(&harness, &server).await;
+    let text = harness
+        .ok("exec", json!({"connection": token, "command": "hang-up"}))
+        .await;
+    assert!(
+        text.contains("the connection to the server ended, so whether the command finished is unknown; connect again"),
+        "{text}"
+    );
+    assert!(text.ends_with("last words"), "{text}");
+    let refused = harness
+        .error("exec", json!({"connection": token, "command": "echo x"}))
+        .await;
+    assert!(refused.contains("has ended"), "{refused}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_shell_call_waiting_when_the_connection_ends_says_so() {
+    let (_server, harness, token) = terminal_connection().await;
+    harness
+        .ok("shell_open", json!({"connection": token, "command": "sh"}))
+        .await;
+    let waiting = harness.ok(
+        "shell_run",
+        json!({"connection": token, "shell": 1, "command": "echo started; sleep 30", "wait_seconds": 30}),
+    );
+    let hang_up = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        harness
+            .ok("exec", json!({"connection": token, "command": "hang-up"}))
+            .await
+    };
+    let (text, _) = tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::join!(waiting, hang_up)
+    })
+    .await
+    .expect("the call outlived the connection");
+    assert!(text.contains("whether it finished is unknown"), "{text}");
+    assert!(text.ends_with("\nstarted"), "{text}");
+}
+
+#[tokio::test]
+async fn a_refused_channel_says_what_holds_the_others() {
+    let Some(sshd) = Sshd::start_with("MaxSessions 2\n").await else {
+        return;
+    };
+    let harness = Harness::start(ALL_FEATURES).await;
+    let token = sshd_token(&harness, &sshd).await;
+    let file = sshd.directory.path().join("notes.txt");
+    std::fs::write(&file, "text").expect("file");
+    harness
+        .ok(
+            "read_file",
+            json!({"connection": token, "path": file.display().to_string()}),
+        )
+        .await;
+    let running = harness.ok("exec", json!({"connection": token, "command": "sleep 3"}));
+    let others = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let refused = harness
+            .error("exec", json!({"connection": token, "command": "echo x"}))
+            .await;
+        assert!(
+            refused.contains("Open now: 1 command, 1 SFTP session"),
+            "{refused}"
+        );
+        assert!(refused.contains("shell_close"), "{refused}");
+    };
+    tokio::join!(running, others);
+    harness
+        .ok("exec", json!({"connection": token, "command": "echo x"}))
+        .await;
+}
+
+#[tokio::test]
+async fn a_channel_refused_with_none_open_is_not_blamed_on_the_limit() {
+    let server = TestServer::start_with(password_server_logins(), 0).await;
+    let harness = Harness::start(ALL_FEATURES).await;
+    let token = password_connection(&harness, &server).await;
+    let refused = harness
+        .error("exec", json!({"connection": token, "command": "echo x"}))
+        .await;
+    assert!(refused.contains("refused to open a channel"), "{refused}");
+    assert!(!refused.contains("MaxSessions"), "{refused}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_closed_shell_makes_room_for_the_next_call_at_once() {
+    let server = TestServer::start_with(password_server_logins(), 1).await;
+    let harness = Harness::start(ALL_FEATURES).await;
+    let token = password_connection(&harness, &server).await;
+    harness
+        .ok("shell_open", json!({"connection": token, "command": "sh"}))
+        .await;
+    let refused = harness
+        .error("exec", json!({"connection": token, "command": "echo x"}))
+        .await;
+    assert!(refused.contains("Open now: 1 shell"), "{refused}");
+    harness
+        .ok("shell_close", json!({"connection": token, "shell": 1}))
+        .await;
+    let status = harness
+        .ok("connection_status", json!({"connection": token}))
+        .await;
+    assert!(status.contains("Channels: none"), "{status}");
+    harness
+        .ok("exec", json!({"connection": token, "command": "echo x"}))
+        .await;
+}
+
+#[tokio::test]
+async fn a_remote_image_is_returned_as_an_image() {
+    let Some((sshd, harness, token)) = sshd_connection().await else {
+        return;
+    };
+    let folder = sshd.directory.path();
+    let signatures: [(&str, &[u8]); 4] = [
+        ("image/png", b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"),
+        ("image/jpeg", b"\xff\xd8\xff\xe0\0\x10JFIF\0"),
+        ("image/gif", b"GIF89a\x01\0\x01\0"),
+        ("image/webp", b"RIFF\x1a\0\0\0WEBPVP8L"),
+    ];
+    let read = |name: &str| {
+        let Value::Object(arguments) =
+            json!({"connection": token, "path": folder.join(name).display().to_string()})
+        else {
+            unreachable!();
+        };
+        harness
+            .client
+            .call_tool(CallToolRequestParams::new("read_file".to_owned()).with_arguments(arguments))
+    };
+    for (media_type, bytes) in signatures {
+        // What the file is called does not matter.
+        std::fs::write(folder.join("picture"), bytes).expect("image");
+        let result = read("picture").await.expect("read_file");
+        let image = result
+            .content
+            .iter()
+            .find_map(|block| block.as_image())
+            .expect("an image block");
+        assert_eq!(image.mime_type, media_type);
+        assert_eq!(BASE64.decode(&image.data).expect("base64"), bytes);
+    }
+
+    let mut large = signatures[0].1.to_vec();
+    large.resize(4_000_000, 0);
+    std::fs::write(folder.join("large.png"), large).expect("image");
+    let refused = harness
+        .error(
+            "read_file",
+            json!({"connection": token, "path": folder.join("large.png").display().to_string()}),
+        )
+        .await;
+    assert!(
+        refused.contains("PNG image of 3.8 MiB") && refused.contains("smaller copy"),
+        "{refused}"
+    );
+}
+
+#[tokio::test]
+async fn a_forwarded_connection_nobody_reads_holds_up_nothing_else() {
+    let server = TestServer::start(password_server_logins()).await;
+    let harness = Harness::start(ALL_FEATURES).await;
+    let token = password_connection(&harness, &server).await;
+    // A target that sends more than every buffer on the way holds.
+    let target = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let target_port = target.local_addr().expect("address").port();
+    const SENT: usize = 24 * 1024 * 1024;
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = target.accept().await {
+            tokio::spawn(async move {
+                let _ = socket.write_all(&vec![7u8; SENT]).await;
+            });
+        }
+    });
+    let text = harness
+        .ok(
+            "forward_local",
+            json!({"connection": token, "remote_host": "127.0.0.1", "remote_port": target_port}),
+        )
+        .await;
+    let mut unread = TcpStream::connect(("127.0.0.1", forward_port(&text)))
+        .await
+        .expect("connect");
+    let mut first = [0u8; 1];
+    unread.read_exact(&mut first).await.expect("data");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let beside = harness.ok(
+        "exec",
+        json!({"connection": token, "command": "echo beside"}),
+    );
+    let text = tokio::time::timeout(Duration::from_secs(20), beside)
+        .await
+        .expect("the unread connection held up the command");
+    assert!(text.contains("beside"), "{text}");
+    // Nothing is lost for having waited.
+    let mut rest = Vec::new();
+    unread.read_to_end(&mut rest).await.expect("the rest");
+    assert_eq!(rest.len(), SENT - 1);
+}
+
+#[tokio::test]
+async fn each_end_of_a_forwarded_connection_can_finish_before_the_other() {
+    let server = TestServer::start(password_server_logins()).await;
+    let harness = Harness::start(ALL_FEATURES).await;
+    let token = password_connection(&harness, &server).await;
+    // Answers with how much it was sent, once the sender says there is no more.
+    let target = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let target_port = target.local_addr().expect("address").port();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = target.accept().await {
+            let mut received = Vec::new();
+            let _ = socket.read_to_end(&mut received).await;
+            let _ = socket
+                .write_all(received.len().to_string().as_bytes())
+                .await;
+        }
+    });
+    let text = harness
+        .ok(
+            "forward_local",
+            json!({"connection": token, "remote_host": "127.0.0.1", "remote_port": target_port}),
+        )
+        .await;
+    let mut socket = TcpStream::connect(("127.0.0.1", forward_port(&text)))
+        .await
+        .expect("connect");
+    socket.write_all(&vec![1u8; 3_000_000]).await.expect("send");
+    socket.shutdown().await.expect("finish sending");
+    let mut answer = String::new();
+    tokio::time::timeout(Duration::from_secs(20), socket.read_to_string(&mut answer))
+        .await
+        .expect("no answer")
+        .expect("read");
+    assert_eq!(answer, "3000000");
 }
 
 /// The number of the shell a `shell_open` result names.

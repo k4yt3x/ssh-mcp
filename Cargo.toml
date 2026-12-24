@@ -1,6 +1,6 @@
 [package]
 name = "ssh-mcp"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
@@ -8,6 +8,7 @@ description = "An MCP server that gives an agent persistent SSH connections, she
 
 [dependencies]
 anyhow = "1"
+base64 = "0.23"
 clap = { version = "4", features = ["derive", "wrap_help"] }
 getrandom = { version = "0.4", features = ["std"] }
 hmac = "0.13"

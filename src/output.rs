@@ -244,6 +244,55 @@ pub(crate) fn ceil_char_boundary(text: &str, index: usize) -> usize {
     index
 }
 
+/// What a result says to do about output it left out, when nothing else can bring it back.
+pub(crate) const RAISE_LIMIT: &str = "raise max_output_bytes or redirect the output to a file";
+
+/// Keep at most `limit` bytes of `text`: the start and the end, with a line in between saying how
+/// much was left out and what to do about it, which is `remedy`.
+pub(crate) fn keep_ends(text: &str, limit: usize, remedy: &str) -> String {
+    if text.len() <= limit {
+        return text.to_owned();
+    }
+    join_ends(text, text, text.len(), limit, remedy)
+}
+
+/// The first half of `limit` from `head`, the rest of it from the end of `tail`, and a line in
+/// between on what is missing of the `total` bytes they come from. Lines are kept whole where they
+/// fit, so a number cut short is not read as another.
+fn join_ends(head: &str, tail: &str, total: usize, limit: usize, remedy: &str) -> String {
+    let head = head
+        .get(..floor_char_boundary(head, limit / 2))
+        .unwrap_or("");
+    let head = head
+        .rfind('\n')
+        .and_then(|end| head.get(..end))
+        .unwrap_or(head);
+    let (tail, _) = keep_end(tail, limit - limit / 2);
+    format!(
+        "{head}\n[... {} omitted; {remedy} ...]\n{tail}",
+        format_size(total.saturating_sub(head.len() + tail.len()) as u64)
+    )
+}
+
+/// The end of `text`, at most `limit` bytes of it, and how many bytes were left out before it. It
+/// starts with a whole line unless its last line alone is longer.
+pub(crate) fn keep_end(text: &str, limit: usize) -> (&str, usize) {
+    if text.len() <= limit {
+        return (text, 0);
+    }
+    let start = text.len() - limit;
+    let after_break = |index: usize| {
+        text.get(index..)
+            .and_then(|rest| rest.find('\n'))
+            .map(|newline| index + newline + 1)
+    };
+    // The byte before the cut tells whether the cut is already at a line's start.
+    let start = after_break(floor_char_boundary(text, start - 1))
+        .filter(|start| *start < text.len())
+        .unwrap_or_else(|| ceil_char_boundary(text, start));
+    (text.get(start..).unwrap_or(""), start)
+}
+
 /// Decode `bytes` as UTF-8, replacing invalid sequences, and keep at most `limit` bytes of text:
 /// the start and the end, with a line in between saying how much was left out.
 pub(crate) fn decode_with_limit(bytes: &[u8], limit: usize) -> String {
@@ -267,20 +316,16 @@ pub(crate) fn decode_with_limit(bytes: &[u8], limit: usize) -> String {
         let length = text.len();
         (text.clone(), text, length)
     };
-    let head = head
-        .get(..floor_char_boundary(&head, limit / 2))
-        .unwrap_or("");
-    let tail_start = ceil_char_boundary(&tail, tail.len().saturating_sub(limit - limit / 2));
-    let tail = tail.get(tail_start..).unwrap_or("");
-    format!(
-        "{head}\n[... {} omitted; raise max_output_bytes or redirect the output to a file ...]\n{tail}",
-        format_size(total.saturating_sub(head.len() + tail.len()) as u64)
-    )
+    join_ends(&head, &tail, total, limit, RAISE_LIMIT)
 }
 
-/// Turn bytes a program wrote to a terminal into plain text: escape sequences are removed, a
-/// carriage return returns to the start of the line so a redrawn progress line keeps only its
-/// last state, and a backspace moves back one character.
+/// How far to the right a program can move the cursor in a line, and so how many spaces a few bytes
+/// of output can become. No terminal here is wider.
+const MAX_CURSOR_COLUMN: usize = 1000;
+
+/// Turn bytes a program wrote to a terminal into plain text: colors and other escape sequences are
+/// removed, and what moves the cursor within the line or edits the line is carried out, so a
+/// progress line or an input line that is drawn again and again keeps only its last state.
 pub(crate) fn clean_terminal_text(raw: &[u8]) -> String {
     let text = String::from_utf8_lossy(raw);
     let mut output = String::with_capacity(text.len());
@@ -291,15 +336,17 @@ pub(crate) fn clean_terminal_text(raw: &[u8]) -> String {
         match character {
             '\u{1b}' => match characters.next() {
                 Some('[') => {
-                    let mut final_byte = None;
+                    let mut parameters = String::new();
+                    let mut action = None;
                     for next in characters.by_ref() {
                         if ('\u{40}'..='\u{7e}').contains(&next) {
-                            final_byte = Some(next);
+                            action = Some(next);
                             break;
                         }
+                        parameters.push(next);
                     }
-                    if final_byte == Some('K') {
-                        line.truncate(cursor);
+                    if let Some(action) = action {
+                        edit_line(&mut line, &mut cursor, action, &parameters);
                     }
                 }
                 Some(']' | 'P' | 'X' | '^' | '_') => {
@@ -348,7 +395,47 @@ pub(crate) fn clean_terminal_text(raw: &[u8]) -> String {
     output
 }
 
+/// Carry out a control sequence that stays within the line: `parameters` is what comes before the
+/// letter `action`. Any other has no effect.
+fn edit_line(line: &mut Vec<char>, cursor: &mut usize, action: char, parameters: &str) {
+    let given = parameters.split(';').next().unwrap_or_default();
+    let count = match given.parse::<usize>() {
+        Ok(count) => count.max(1),
+        Err(_) if given.is_empty() => 1,
+        Err(_) => return,
+    };
+    let farthest = line.len().max(MAX_CURSOR_COLUMN);
+    let here = (*cursor).min(line.len());
+    match action {
+        'C' => *cursor = cursor.saturating_add(count).min(farthest),
+        'D' => *cursor = cursor.saturating_sub(count),
+        'G' => *cursor = (count - 1).min(farthest),
+        'K' => match given {
+            "1" => line
+                .iter_mut()
+                .take(*cursor + 1)
+                .for_each(|shown| *shown = ' '),
+            "2" => line.clear(),
+            _ => line.truncate(*cursor),
+        },
+        'P' => {
+            line.drain(here..here.saturating_add(count).min(line.len()));
+        }
+        '@' if here < line.len() => {
+            line.splice(
+                here..here,
+                std::iter::repeat_n(' ', count.min(MAX_CURSOR_COLUMN)),
+            );
+            line.truncate(farthest);
+        }
+        _ => {}
+    }
+}
+
 fn put_character(line: &mut Vec<char>, cursor: &mut usize, character: char) {
+    while line.len() < *cursor {
+        line.push(' ');
+    }
     if let Some(slot) = line.get_mut(*cursor) {
         *slot = character;
     } else {
@@ -404,6 +491,31 @@ mod tests {
     }
 
     #[test]
+    fn a_line_edited_with_cursor_moves_shows_its_last_state() {
+        // Python's prompt draws its line again for every key.
+        assert_eq!(
+            clean_terminal_text(
+                b"\x1b[1;35m>>> \x1b[0m\x1b[4D\x1b[4C\x1b[4D>>> a\x1b[5D\x1b[5C\x1b[5D>>> ab\r\n"
+            ),
+            ">>> ab\n"
+        );
+        assert_eq!(
+            clean_terminal_text(b"echo hllo\x1b[3D\x1b[1@e"),
+            "echo hello"
+        );
+        assert_eq!(clean_terminal_text(b"abcXdef\x1b[4D\x1b[P"), "abcdef");
+        assert_eq!(clean_terminal_text(b"a\x1b[3Cb"), "a   b");
+        assert_eq!(clean_terminal_text(b"old\x1b[2K\x1b[Gnew"), "new");
+        assert_eq!(clean_terminal_text(b"abc\x1b[2D\x1b[1Kx"), " xc");
+    }
+
+    #[test]
+    fn cursor_moves_cannot_blow_up_the_text() {
+        let text = clean_terminal_text(&b"\x1b[999999999Cx\x1b[999999999@y".repeat(50));
+        assert!(text.len() <= MAX_CURSOR_COLUMN + 100, "{}", text.len());
+    }
+
+    #[test]
     fn backspace_moves_back_one_character() {
         assert_eq!(clean_terminal_text(b"abc\x08\x08X"), "aXc");
     }
@@ -422,6 +534,17 @@ mod tests {
         let limited = decode_with_limit(text.as_bytes(), 11);
         assert!(limited.starts_with("éé\n"));
         assert!(limited.ends_with("\nééé"));
+    }
+
+    #[test]
+    fn the_end_of_a_text_starts_with_a_whole_line() {
+        let text = "first\nsecond\nthird";
+        assert_eq!(keep_end(text, 100), (text, 0));
+        assert_eq!(keep_end(text, 5), ("third", 13));
+        assert_eq!(keep_end(text, 11), ("third", 13));
+        assert_eq!(keep_end(text, 12), ("second\nthird", 6));
+        assert_eq!(keep_end(text, 3), ("ird", 15));
+        assert_eq!(keep_end("ééé\né", 3), ("é", 7));
     }
 
     #[test]

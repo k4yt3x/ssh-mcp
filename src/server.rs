@@ -3,6 +3,7 @@
 
 use std::{sync::Arc, time::Duration};
 
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use rmcp::{
     RoleServer, ServerHandler,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
@@ -171,7 +172,7 @@ struct ExecArguments {
 struct ShellOpenArguments {
     /// The token connect returned.
     connection: String,
-    /// Program to run instead of the login shell, such as `bash` or `python3`.
+    /// Program to run instead of the login shell, such as `bash`, `powershell` or `python3`.
     command: Option<String>,
     /// Leave the terminal as the program sets it up: no prompt detection or exit codes.
     raw: Option<bool>,
@@ -195,8 +196,8 @@ struct ShellRunArguments {
     /// Seconds to wait for it to finish before returning `still running`. Default 30.
     #[schemars(range(min = 0))]
     wait_seconds: Option<f64>,
-    /// The most output to return; the rest of the stream waits for shell_read, and a screen is
-    /// cut to fit. Default 65536.
+    /// The most bytes of output to return. Beyond it, a finished command's start and end are kept,
+    /// and a running one's output waits for shell_read. Default 65536.
     #[schemars(range(min = 1))]
     max_output_bytes: Option<usize>,
 }
@@ -208,18 +209,18 @@ struct ShellSendArguments {
     connection: String,
     /// The shell number shell_open returned.
     shell: u32,
-    /// Text typed as is; end it with a newline or press enter to submit a line.
+    /// Text to type; a newline in it presses enter, so end it with one to submit the line.
     text: Option<String>,
     /// Keys pressed after the text: enter, tab, escape, backspace, delete, insert, space, up,
     /// down, left, right, home, end, page_up, page_down, f1 to f12, or ctrl+ a letter.
     keys: Option<Vec<String>>,
-    /// Regex to wait for in the output that follows the input.
+    /// Regex to wait for in the output that follows the input. The terminal's echo of the text
+    /// does not count.
     until: Option<String>,
     /// Most seconds to wait. Default 10.
     #[schemars(range(min = 0))]
     wait_seconds: Option<f64>,
-    /// The most output to return; the rest of the stream waits for shell_read, and a screen is
-    /// cut to fit. Default 65536.
+    /// The most bytes of output to return, as in shell_run. Default 65536.
     #[schemars(range(min = 1))]
     max_output_bytes: Option<usize>,
 }
@@ -233,6 +234,15 @@ enum ViewArgument {
     Screen,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(inline)]
+enum FromArgument {
+    Unread,
+    Latest,
+    Command,
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(transform = strip_formats)]
 struct ShellReadArguments {
@@ -242,6 +252,10 @@ struct ShellReadArguments {
     shell: u32,
     /// Regex to wait for in the output not yet returned.
     until: Option<String>,
+    /// `unread` (default): output no result has returned, oldest first. `latest`: only the end of
+    /// it, skipping what does not fit. `command`: the last shell_run command's output again, from
+    /// its start.
+    from: Option<FromArgument>,
     /// Most seconds to wait for the running command to finish, until to match, or new output to
     /// settle. Default 0: return at once.
     #[schemars(range(min = 0))]
@@ -249,8 +263,7 @@ struct ShellReadArguments {
     /// `stream`: new output as text. `screen`: the rendered terminal. `auto` (default): the screen
     /// while a full-screen program runs, the stream otherwise.
     view: Option<ViewArgument>,
-    /// The most output to return; the rest of the stream waits for the next read, and a screen is
-    /// cut to fit. Default 65536.
+    /// The most bytes of output to return. Default 65536.
     #[schemars(range(min = 1))]
     max_output_bytes: Option<usize>,
 }
@@ -419,9 +432,34 @@ fn parse_mode(mode: Option<&str>) -> Result<Option<u32>, ToolError> {
     .transpose()
 }
 
-fn finish(result: Result<String, ToolError>) -> CallToolResult {
+/// What a tool returns when it succeeds.
+struct ToolContent(Vec<ContentBlock>);
+
+impl From<String> for ToolContent {
+    fn from(text: String) -> Self {
+        Self(vec![ContentBlock::text(text)])
+    }
+}
+
+impl From<sftp::ReadOutcome> for ToolContent {
+    fn from(outcome: sftp::ReadOutcome) -> Self {
+        match outcome {
+            sftp::ReadOutcome::Text(text) => text.into(),
+            sftp::ReadOutcome::Image {
+                description,
+                format,
+                bytes,
+            } => Self(vec![
+                ContentBlock::text(description),
+                ContentBlock::image(BASE64.encode(bytes), format.media_type()),
+            ]),
+        }
+    }
+}
+
+fn finish(result: Result<impl Into<ToolContent>, ToolError>) -> CallToolResult {
     match result {
-        Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
+        Ok(content) => CallToolResult::success(content.into().0),
         Err(error) => CallToolResult::error(vec![ContentBlock::text(error.message())]),
     }
 }
@@ -483,6 +521,15 @@ impl SshServer {
 
     fn connection(&self, token: &str) -> Result<ConnectionUse, ToolError> {
         self.registry.get(token)
+    }
+
+    /// The result of a tool that uses the connection `token` names.
+    fn finish(
+        &self,
+        token: &str,
+        result: Result<impl Into<ToolContent>, ToolError>,
+    ) -> CallToolResult {
+        finish(self.registry.explain(token, result))
     }
 
     async fn sftp_session(
@@ -581,7 +628,7 @@ impl SshServer {
     }
 
     #[tool(
-        description = "Describe a connection: where it logs in, the server, its host key, idle time left, and its open shells and forwards.",
+        description = "Describe a connection: where it logs in, the server, its host key, idle time left, and its open channels, shells and forwards.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn connection_status(
@@ -629,16 +676,17 @@ impl SshServer {
                     DEFAULT_EXEC_TIMEOUT,
                 )?,
                 max_output_bytes: output_limit(arguments.max_output_bytes)?,
+                windows_server: connection.is_windows(),
             };
             let mut progress = Progress::from_context(&context);
             exec::run(&connection.handle, request, &context.ct, &mut progress).await
         }
         .await;
-        finish(result)
+        self.finish(&arguments.connection, result)
     }
 
     #[tool(
-        description = "Start a persistent shell in a terminal. A program that answers the POSIX shell setup (the login shell, sh, bash, zsh) is managed: shell_run reports exit codes, results say when it is back at its prompt, pagers are set to cat, no history is saved, and history expansion and command and prompt hooks are off. Other programs (fish, device CLIs, REPLs) and raw=true get a plain terminal, driven with shell_send and shell_read.",
+        description = "Start a persistent shell in a terminal. POSIX shells (the login shell, sh, bash, zsh), and cmd.exe and PowerShell on a Windows server, are managed: shell_run reports exit codes, results say when the shell is back at its prompt, pagers are set to cat, no history is saved, and history expansion and command and prompt hooks are off. Other programs (fish, device CLIs, REPLs) and raw=true get a plain terminal, driven with shell_send and shell_read. The shell ends with its connection, which hangs up what runs in it.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -657,11 +705,13 @@ impl SshServer {
                 raw: arguments.raw.unwrap_or(false),
                 columns: arguments.columns.unwrap_or(DEFAULT_COLUMNS),
                 rows: arguments.rows.unwrap_or(DEFAULT_ROWS),
+                max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+                windows_server: connection.is_windows(),
             };
             shell::open(&connection.handle, &connection.shells, request, &context.ct).await
         }
         .await;
-        finish(result)
+        self.finish(&arguments.connection, result)
     }
 
     #[tool(
@@ -695,11 +745,11 @@ impl SshServer {
             .await
         }
         .await;
-        finish(result)
+        self.finish(&arguments.connection, result)
     }
 
     #[tool(
-        description = "Type into a shell: the text as is, then the keys. Answers prompts, drives REPLs and full-screen programs, interrupts with ctrl+c. Returns once output has been quiet for a moment, until matches, or wait_seconds runs out.",
+        description = "Type into a shell: the text, then the keys. Answers prompts, drives REPLs and full-screen programs, interrupts with ctrl+c. Returns once output has been quiet for a moment, until matches, or wait_seconds runs out.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -731,11 +781,11 @@ impl SshServer {
             .await
         }
         .await;
-        finish(result)
+        self.finish(&arguments.connection, result)
     }
 
     #[tool(
-        description = "Return a shell's state and the output not yet returned. With wait_seconds, waits until the running command finishes, until matches, new output settles, or the time runs out. A call ended early by the client leaves the output for the next read.",
+        description = "Return a shell's state and the output not yet returned. With wait_seconds, waits until the running command finishes, until matches, new output settles, or the time runs out, and says which. A call ended early by the client leaves the output for the next read.",
         annotations(read_only_hint = true, open_world_hint = true)
     )]
     async fn shell_read(
@@ -748,6 +798,11 @@ impl SshServer {
             let request = shell::ReadRequest {
                 until: arguments.until,
                 wait: seconds("wait_seconds", arguments.wait_seconds, Duration::ZERO)?,
+                from: match arguments.from.unwrap_or(FromArgument::Unread) {
+                    FromArgument::Unread => shell::ReadFrom::Unread,
+                    FromArgument::Latest => shell::ReadFrom::Latest,
+                    FromArgument::Command => shell::ReadFrom::Command,
+                },
                 view: match arguments.view.unwrap_or(ViewArgument::Auto) {
                     ViewArgument::Auto => shell::View::Auto,
                     ViewArgument::Stream => shell::View::Stream,
@@ -766,7 +821,7 @@ impl SshServer {
             .await
         }
         .await;
-        finish(result)
+        self.finish(&arguments.connection, result)
     }
 
     #[tool(
@@ -779,14 +834,19 @@ impl SshServer {
     ) -> CallToolResult {
         let result = async {
             let connection = self.connection(&arguments.connection)?;
-            shell::close(&connection.shells, arguments.shell).await
+            shell::close(
+                &connection.shells,
+                arguments.shell,
+                DEFAULT_MAX_OUTPUT_BYTES,
+            )
+            .await
         }
         .await;
-        finish(result)
+        self.finish(&arguments.connection, result)
     }
 
     #[tool(
-        description = "Read lines of a remote UTF-8 text file over SFTP: files up to 64 MiB, at most 256 KiB of lines per result.",
+        description = "Read lines of a remote UTF-8 text file over SFTP: files up to 64 MiB, at most 256 KiB of lines per result. A PNG, JPEG, GIF or WebP file is returned as an image.",
         annotations(read_only_hint = true, open_world_hint = true)
     )]
     async fn read_file(
@@ -814,7 +874,7 @@ impl SshServer {
             sftp::read_file(&connection.sftp, &session, request, &context.ct).await
         }
         .await;
-        finish(result)
+        self.finish(&arguments.connection, result)
     }
 
     #[tool(
@@ -844,7 +904,7 @@ impl SshServer {
             .await
         }
         .await;
-        finish(result)
+        self.finish(&arguments.connection, result)
     }
 
     #[tool(
@@ -873,7 +933,7 @@ impl SshServer {
             sftp::edit_file(&connection.sftp, &session, request, &context.ct).await
         }
         .await;
-        finish(result)
+        self.finish(&arguments.connection, result)
     }
 
     #[tool(
@@ -905,7 +965,7 @@ impl SshServer {
             sftp::upload(&session, request, &context.ct, &mut progress).await
         }
         .await;
-        finish(result)
+        self.finish(&arguments.connection, result)
     }
 
     #[tool(
@@ -941,7 +1001,7 @@ impl SshServer {
             .await
         }
         .await;
-        finish(result)
+        self.finish(&arguments.connection, result)
     }
 
     #[tool(
@@ -971,7 +1031,7 @@ impl SshServer {
             .await
         }
         .await;
-        finish(result)
+        self.finish(&arguments.connection, result)
     }
 
     #[tool(
@@ -1006,7 +1066,7 @@ impl SshServer {
             .await
         }
         .await;
-        finish(result)
+        self.finish(&arguments.connection, result)
     }
 
     #[tool(
@@ -1034,7 +1094,7 @@ impl SshServer {
             .await
         }
         .await;
-        finish(result)
+        self.finish(&arguments.connection, result)
     }
 
     #[tool(
@@ -1056,7 +1116,7 @@ impl SshServer {
             .await
         }
         .await;
-        finish(result)
+        self.finish(&arguments.connection, result)
     }
 }
 

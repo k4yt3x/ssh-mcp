@@ -27,10 +27,41 @@
 - Anything else (fish, REPLs, device CLIs), or `raw: true`, is a plain terminal driven with
   `shell_send` and `shell_read`. With `raw: true`, nothing is typed into it.
 - A command still running after `wait_seconds` keeps running; `shell_read` reports how it ended.
+- A shell ends with its connection, which hangs up what runs in it, also what was started with
+  `&`. A connection closes after `idle_timeout_seconds` without a tool call, even while a command
+  runs in one of its shells.
 - A command left incomplete (an unclosed quote or here-document) is canceled.
 - A call the client cancels interrupts nothing; its output waits for `shell_read`.
-- Each result returns only new output. Full-screen programs are shown as the rendered screen, cut
-  to `max_output_bytes`.
+- Full-screen programs are shown as the rendered screen, cut to `max_output_bytes`. Programs that
+  ask the terminal about itself get an answer, except at the prompt.
+
+### Output
+
+- Each result returns only new output. While a command runs, the oldest comes first and the rest
+  waits for `shell_read`; `from: latest` skips to the end.
+- Once the shell is back at its prompt, output over `max_output_bytes` is cut in the middle.
+  `shell_read` with `from: command` returns the last command's output again.
+- Output nobody read before the last command or input is shown under its own heading, cut to the
+  room that is left.
+- `until` ignores the first appearance of the text typed in the same call, since that is usually
+  the terminal's echo.
+
+### Windows servers
+
+- A server counts as Windows when its version string says so, as OpenSSH for Windows's does.
+- `cmd.exe`, Windows PowerShell and PowerShell 7 are managed when they show their usual prompt
+  (`C:\...>` or `PS C:\...>`). The setup replaces the prompt and sets `GIT_PAGER` to `cat`; in
+  PowerShell it also unloads PSReadLine and turns progress bars off.
+- `cmd.exe` runs a command line by line, as if typed: `for` takes `%i`, not `%%i`, and labels and
+  `goto` do not work. `%ERRORLEVEL%` is 0 at the start of each `shell_run`.
+- PowerShell's exit code is 0 when the last statement succeeded, a failed program's own code, and 1
+  otherwise.
+- Output is read off the server's console, which turns tabs into spaces and drops spaces at the end
+  of lines.
+- The server does not report the exit code of a program run in a terminal, such as a shell that
+  ends with `exit 3`. For a command that `exec` stopped it reports 0, so the result gives no code.
+- `exec` returns the bytes a program prints. Outside ASCII they are often in the server's code page
+  and arrive damaged; a shell shows them right.
 
 ## Files
 
@@ -44,6 +75,8 @@
 - `upload` and `download` copy folders recursively, with permissions and symlinks. Each file is
   written under a temporary name and renamed into place. An existing destination needs `overwrite`,
   and its parent folder must exist. Folders that already exist keep their permissions.
+- `read_file` returns PNG, JPEG, GIF and WebP files as images, whatever they are called. It does not
+  write them to this machine.
 - Sockets, devices and pipes are skipped inside folders and refused on their own, including by
   `write_file`.
 - A canceled `upload`, `download`, `write_file` or `edit_file` stops before its next change.
@@ -55,7 +88,7 @@
   It stops a command after 64 MiB of output. After the command exits, it returns once output has
   paused for 1 second, and at most 10 seconds later, even if a background process still holds its
   output open.
-- A shell keeps at most 16 MiB of unread output. `shell_close` returns at most 64 KiB.
+- A shell keeps the last 16 MiB of output. `shell_close` returns at most 64 KiB.
 - A server that makes `HISTFILE` read-only, as audit setups do, keeps the whole history, the setup
   line and command wrappers included. zsh set to save each line as it is entered
   (`INC_APPEND_HISTORY`, `SHARE_HISTORY`) saves the setup line unless `HIST_IGNORE_SPACE` is also
@@ -65,11 +98,14 @@
   PKCS#8 keys with PBES1 or PKCS#12 encryption. `ssh-keygen -p -f <key file>` rewrites them in
   OpenSSH format; for PBES1, `openssl pkcs8 -topk8 -v2 aes-256-cbc` re-encrypts them (OpenSSL 3
   also needs `-provider legacy -provider default`).
-- `read_file` and `edit_file` take files up to 64 MiB; `read_file` returns 256 KiB at a time.
+- `read_file` and `edit_file` take files up to 64 MiB; `read_file` returns 256 KiB at a time, and
+  images up to 3 MiB.
 - `download` refuses a folder with more than 100,000 entries.
 - Servers cap channels per connection (OpenSSH's `MaxSessions`, 10 by default). Each shell,
-  running command and SFTP session uses one; a folder download uses two.
-- A forwarded connection whose local end stops reading can stall the whole SSH connection.
-  `forward_close` stops new connections; those already open go on until they close.
+  running command and SFTP session uses one; a folder download uses two. `connection_status` counts
+  them.
+- What the server sends through a forward is kept in memory until the local end reads it. When a
+  connection's forwards hold over 128 MiB, those holding more than an even share are reset.
+- `forward_close` stops new connections; those already open go on until they close.
 - If the server's SFTP process dies, the file tools fail until the agent reconnects.
 - The host key is checked on the first key exchange only, not when keys are renegotiated.

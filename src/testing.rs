@@ -19,7 +19,7 @@ use russh::{
 };
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::Mutex,
+    sync::{Mutex, OwnedSemaphorePermit, Semaphore},
 };
 
 /// A new random Ed25519 key.
@@ -60,6 +60,7 @@ pub(crate) struct Logins {
 /// - `sleep`: runs until a signal and reports it as the exit signal
 /// - `stubborn`: ignores TERM, exits on KILL
 /// - `flood BYTES`: prints BYTES bytes of `x`
+/// - `hang-up`: prints `last words` and ends the whole connection
 ///
 /// It also opens `direct-tcpip` channels to 127.0.0.1 and serves `tcpip-forward` requests.
 pub(crate) struct TestServer {
@@ -69,6 +70,12 @@ pub(crate) struct TestServer {
 
 impl TestServer {
     pub(crate) async fn start(logins: Logins) -> Self {
+        Self::start_with(logins, usize::MAX).await
+    }
+
+    /// Start a server that allows `session_limit` session channels on a connection, and like sshd
+    /// counts one for a moment after the client has closed it.
+    pub(crate) async fn start_with(logins: Logins, session_limit: usize) -> Self {
         let host_key = random_private_key();
         let public = host_key.public_key().clone();
         let mut methods = MethodSet::empty();
@@ -107,6 +114,10 @@ impl TestServer {
                     key_accepted: false,
                     password_accepted: false,
                     signals: Arc::new(Mutex::new(HashMap::new())),
+                    session_slots: Arc::new(Semaphore::new(
+                        session_limit.min(Semaphore::MAX_PERMITS),
+                    )),
+                    held_slots: HashMap::new(),
                 };
                 let config = Arc::clone(&config);
                 tokio::spawn(async move {
@@ -128,6 +139,8 @@ struct TestHandler {
     key_accepted: bool,
     password_accepted: bool,
     signals: Arc<Mutex<HashMap<ChannelId, tokio::sync::mpsc::UnboundedSender<russh::Sig>>>>,
+    session_slots: Arc<Semaphore>,
+    held_slots: HashMap<ChannelId, OwnedSemaphorePermit>,
 }
 
 fn only(method: MethodKind) -> Option<MethodSet> {
@@ -235,6 +248,11 @@ impl server::Handler for TestHandler {
         reply: server::ChannelOpenHandle,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        let Ok(slot) = Arc::clone(&self.session_slots).try_acquire_owned() else {
+            drop(reply);
+            return Ok(());
+        };
+        self.held_slots.insert(channel.id(), slot);
         let (signal_sender, signal_receiver) = tokio::sync::mpsc::unbounded_channel();
         self.signals
             .lock()
@@ -242,6 +260,19 @@ impl server::Handler for TestHandler {
             .insert(channel.id(), signal_sender);
         reply.accept().await;
         tokio::spawn(run_scripted(channel, session.handle(), signal_receiver));
+        Ok(())
+    }
+
+    async fn channel_close(
+        &mut self,
+        channel: ChannelId,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let slot = self.held_slots.remove(&channel);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            drop(slot);
+        });
         Ok(())
     }
 
@@ -414,6 +445,17 @@ async fn run_scripted(
                 .await;
             break;
         },
+        "hang-up" => {
+            let _ = channel.data(&b"last words\n"[..]).await;
+            let _ = handle
+                .disconnect(
+                    russh::Disconnect::ByApplication,
+                    String::new(),
+                    String::new(),
+                )
+                .await;
+            return;
+        }
         "flood" => {
             let mut remaining: usize = argument.parse().unwrap_or(0);
             let chunk = vec![b'x'; 32 * 1024];

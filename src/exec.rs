@@ -9,7 +9,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     client::{
-        CLOSE_TIMEOUT, REQUEST_TIMEOUT, SshHandle, best_effort, bounded, open_session_channel,
+        CLOSE_TIMEOUT, ChannelPurpose, REQUEST_TIMEOUT, SshHandle, best_effort, bounded,
+        open_session_channel,
     },
     output::{
         PROGRESS_INTERVAL, Progress, ToolError, decode_with_limit, format_duration, format_size,
@@ -45,6 +46,8 @@ pub(crate) struct ExecRequest {
     pub(crate) timeout: Duration,
     /// The most bytes of each stream the result shows.
     pub(crate) max_output_bytes: usize,
+    /// The server runs Windows, whose exit code for a command it was told to stop is 0.
+    pub(crate) windows_server: bool,
 }
 
 enum Exit {
@@ -66,7 +69,8 @@ pub(crate) async fn run(
     cancel: &CancellationToken,
     progress: &mut Progress,
 ) -> Result<String, ToolError> {
-    let mut channel = open_session_channel(handle, cancel).await?;
+    let (mut channel, _channel_use) =
+        open_session_channel(handle, ChannelPurpose::Command, cancel).await?;
     if let Err(error) = bounded(
         REQUEST_TIMEOUT,
         "send the command",
@@ -101,10 +105,12 @@ pub(crate) async fn run(
     let mut stop: Option<StopReason> = None;
     let mut signals_sent: Vec<&str> = Vec::new();
     let mut steps_taken = 0;
+    let mut closed_here = false;
     let mut exec_confirmed = false;
     let mut drain_until = None;
     let mut left_output_open = false;
     let mut unresponsive = false;
+    let mut connection_ended = false;
     let mut progress_tick = tokio::time::interval(PROGRESS_INTERVAL);
     progress_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -162,7 +168,13 @@ pub(crate) async fn run(
                         "The server refused to run the command. It may allow only an interactive shell: try shell_open.",
                     ));
                 }
-                Some(ChannelMsg::Close) | None => break,
+                Some(ChannelMsg::Close) => break,
+                // A server that is done with a command closes its channel. Without that, the
+                // connection ended, unless the last stop step closed the channel here.
+                None => {
+                    connection_ended = !closed_here;
+                    break;
+                }
                 Some(_) => {}
             },
             () = tokio::time::sleep_until(drain_until.unwrap_or(next_step)), if drain_until.is_some() => {
@@ -198,6 +210,7 @@ pub(crate) async fn run(
                     }
                     2 => {
                         best_effort(STOP_GRACE, "closing the exec channel", channel.close()).await;
+                        closed_here = true;
                     }
                     _ => break,
                 }
@@ -233,6 +246,7 @@ pub(crate) async fn run(
             signals_sent,
             left_output_open,
             unresponsive,
+            connection_ended,
         },
         &stdout,
         &stderr,
@@ -249,6 +263,8 @@ struct Ending {
     left_output_open: bool,
     /// A signal could not be sent: the server stopped taking requests.
     unresponsive: bool,
+    /// The whole connection ended before the server said it was done with the command.
+    connection_ended: bool,
 }
 
 /// Add `data` to `stream` without letting both streams together pass [`MAX_CAPTURE_BYTES`].
@@ -267,12 +283,22 @@ fn describe(request: &ExecRequest, ending: &Ending, stdout: &[u8], stderr: &[u8]
         signals_sent,
         left_output_open,
         unresponsive,
+        connection_ended,
     } = ending;
     let outcome = match exit {
+        // A Windows server ends the command itself and reports 0 for it. Elsewhere the code is the
+        // command's own: a program may exit cleanly when it is told to stop.
+        Some(Exit::Status(0)) if stop.is_some() && request.windows_server => {
+            "stopped before it finished".to_owned()
+        }
         Some(Exit::Status(code)) => format!("exit code {code}"),
         Some(Exit::Signal { name, core_dumped }) => {
             let core = if *core_dumped { ", core dumped" } else { "" };
             format!("killed by signal {name}{core}")
+        }
+        None if *connection_ended => {
+            "the connection to the server ended, so whether the command finished is unknown; connect again"
+                .to_owned()
         }
         None => "no exit status reported".to_owned(),
     };
@@ -296,6 +322,9 @@ fn describe(request: &ExecRequest, ending: &Ending, stdout: &[u8], stderr: &[u8]
         );
     }
     let headline = match stop {
+        None if *connection_ended && exit.is_none() => {
+            format!("[after {}, {outcome}{notes}]", format_duration(*elapsed))
+        }
         None => format!("[{outcome} after {}{notes}]", format_duration(*elapsed)),
         Some(StopReason::TimedOut) => format!(
             "[timed out after {}{stopped_with}; {outcome}{notes}]",
@@ -325,4 +354,43 @@ fn describe(request: &ExecRequest, ending: &Ending, stdout: &[u8], stderr: &[u8]
         text.push_str("\n(no output)");
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The result for a command that reported exit code 0 after it was stopped at its timeout.
+    fn stopped_with_exit_code_0(windows_server: bool) -> String {
+        let request = ExecRequest {
+            command: "serve".to_owned(),
+            stdin: None,
+            timeout: Duration::from_secs(4),
+            max_output_bytes: 1024,
+            windows_server,
+        };
+        let ending = Ending {
+            elapsed: Duration::from_secs(4),
+            exit: Some(Exit::Status(0)),
+            stop: Some(StopReason::TimedOut),
+            signals_sent: vec!["TERM"],
+            left_output_open: false,
+            unresponsive: false,
+            connection_ended: false,
+        };
+        describe(&request, &ending, b"", b"")
+    }
+
+    #[test]
+    fn a_stopped_command_keeps_its_exit_code_0_except_on_a_windows_server() {
+        let posix = stopped_with_exit_code_0(false);
+        assert!(posix.starts_with("[timed out after 4.0s"), "{posix}");
+        assert!(posix.contains("; exit code 0]"), "{posix}");
+        let windows = stopped_with_exit_code_0(true);
+        assert!(
+            windows.contains("; stopped before it finished]"),
+            "{windows}"
+        );
+        assert!(!windows.contains("exit code"), "{windows}");
+    }
 }

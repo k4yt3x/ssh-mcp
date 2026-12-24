@@ -17,7 +17,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     client::{
-        CLOSE_TIMEOUT, REQUEST_TIMEOUT, SshHandle, best_effort, bounded, open_session_channel,
+        CLOSE_TIMEOUT, ChannelPurpose, ChannelUse, REQUEST_TIMEOUT, SshHandle, best_effort,
+        bounded, open_session_channel,
     },
     output::{Progress, ToolError, floor_char_boundary, format_duration, format_size, random_hex},
     paths::{open_regular_file, resolve_local_path},
@@ -27,7 +28,7 @@ use crate::{
 /// tools from interleaving on it.
 #[derive(Default)]
 pub(crate) struct SftpState {
-    session: tokio::sync::Mutex<Option<Arc<SftpSession>>>,
+    session: tokio::sync::Mutex<Option<(Arc<SftpSession>, ChannelUse)>>,
     /// Held shared by `read_file` and exclusively by `write_file` and `edit_file`. An edit reads
     /// the file and writes it back, so a write in between would be lost, and a write truncates the
     /// file before it writes, so a read in between would see part of it. Waiting for it needs no
@@ -37,6 +38,13 @@ pub(crate) struct SftpState {
 
 /// The largest file `read_file` and `edit_file` read whole.
 const MAX_TEXT_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// The largest image `read_file` returns. A result carries an image whole, and as text a third
+/// longer than its bytes.
+const MAX_IMAGE_BYTES: u64 = 3 * 1024 * 1024;
+
+/// How much of the start of a file tells an image format.
+const IMAGE_SIGNATURE_BYTES: u64 = 12;
 
 /// The most text one `read_file` result returns; the result says where to continue.
 const MAX_READ_RESULT_BYTES: usize = 256 * 1024;
@@ -84,8 +92,9 @@ fn sftp_config() -> Config {
 async fn open_sftp_channel(
     handle: &SshHandle,
     cancel: &CancellationToken,
-) -> Result<russh::ChannelStream<russh::client::Msg>, ToolError> {
-    let mut channel = open_session_channel(handle, cancel).await?;
+) -> Result<(russh::ChannelStream<russh::client::Msg>, ChannelUse), ToolError> {
+    let (mut channel, channel_use) =
+        open_session_channel(handle, ChannelPurpose::Sftp, cancel).await?;
     bounded(
         REQUEST_TIMEOUT,
         "request SFTP",
@@ -100,7 +109,7 @@ async fn open_sftp_channel(
             () = cancel.cancelled() => break canceled(),
         };
         match message {
-            Some(russh::ChannelMsg::Success) => return Ok(channel.into_stream()),
+            Some(russh::ChannelMsg::Success) => return Ok((channel.into_stream(), channel_use)),
             Some(russh::ChannelMsg::Failure) => break sftp_unavailable("the request was refused"),
             Some(russh::ChannelMsg::Close) | None => {
                 break sftp_unavailable("the channel was closed");
@@ -128,10 +137,10 @@ pub(crate) async fn session(
         slot = state.session.lock() => slot,
         () = cancel.cancelled() => return Err(canceled()),
     };
-    if let Some(session) = slot.as_ref() {
+    if let Some((session, _)) = slot.as_ref() {
         return Ok(Arc::clone(session));
     }
-    let stream = open_sftp_channel(handle, cancel).await?;
+    let (stream, channel_use) = open_sftp_channel(handle, cancel).await?;
     let session = tokio::select! {
         started = SftpSession::new_with_config(stream, sftp_config()) => {
             started.map_err(sftp_unavailable)?
@@ -139,7 +148,7 @@ pub(crate) async fn session(
         () = cancel.cancelled() => return Err(canceled()),
     };
     let session = Arc::new(session);
-    *slot = Some(Arc::clone(&session));
+    *slot = Some((Arc::clone(&session), channel_use));
     Ok(session)
 }
 
@@ -268,46 +277,110 @@ fn require_regular_file(metadata: &Metadata, path: &str, instead: &str) -> Resul
     }
 }
 
-/// Read a remote text file whole, refusing folders, huge files and binary content.
-async fn read_text(session: &SftpSession, path: &str) -> Result<String, ToolError> {
+/// An image format `read_file` returns as an image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ImageFormat {
+    Png,
+    Jpeg,
+    Gif,
+    WebP,
+}
+
+impl ImageFormat {
+    /// The format of a file that starts with `bytes`, whatever its name says.
+    fn of(bytes: &[u8]) -> Option<Self> {
+        if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            Some(Self::Png)
+        } else if bytes.starts_with(b"\xff\xd8\xff") {
+            Some(Self::Jpeg)
+        } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+            Some(Self::Gif)
+        } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+            Some(Self::WebP)
+        } else {
+            None
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Png => "PNG",
+            Self::Jpeg => "JPEG",
+            Self::Gif => "GIF",
+            Self::WebP => "WebP",
+        }
+    }
+
+    /// The media type a client shows it by.
+    pub(crate) fn media_type(self) -> &'static str {
+        match self {
+            Self::Png => "image/png",
+            Self::Jpeg => "image/jpeg",
+            Self::Gif => "image/gif",
+            Self::WebP => "image/webp",
+        }
+    }
+}
+
+/// The content of a remote file.
+enum Content {
+    Text(String),
+    Image(ImageFormat, Vec<u8>),
+}
+
+/// Read a remote file whole, refusing folders, huge files and binary content other than images.
+async fn read_content(session: &SftpSession, path: &str) -> Result<Content, ToolError> {
     let metadata = session
         .metadata(path)
         .await
         .map_err(|error| sftp_failure("read", path, error))?;
     require_regular_file(&metadata, path, "read it")?;
-    let too_large = || {
-        ToolError::new(format!(
-            "{path} is larger than {}, too large to read as text; use download, or exec with head, tail or grep.",
-            format_size(MAX_TEXT_FILE_BYTES)
-        ))
-    };
-    if metadata.len() > MAX_TEXT_FILE_BYTES {
-        return Err(too_large());
-    }
-    // The size is only what stat said; a file that grows while it is read is still cut off.
     let mut file = session
         .open(path)
         .await
         .map_err(|error| sftp_failure("read", path, error))?;
     let mut bytes = Vec::new();
     (&mut file)
-        .take(MAX_TEXT_FILE_BYTES + 1)
+        .take(IMAGE_SIGNATURE_BYTES)
         .read_to_end(&mut bytes)
         .await
         .map_err(|error| sftp_failure("read", path, error))?;
-    if bytes.len() as u64 > MAX_TEXT_FILE_BYTES {
-        return Err(too_large());
+    let image = ImageFormat::of(&bytes);
+    let limit = match image {
+        Some(_) => MAX_IMAGE_BYTES,
+        None => MAX_TEXT_FILE_BYTES,
+    };
+    // The size is only what stat said; a file that grows while it is read is still cut off.
+    let size = metadata.len();
+    if size <= limit {
+        (&mut file)
+            .take(limit + 1 - bytes.len() as u64)
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|error| sftp_failure("read", path, error))?;
     }
-    if bytes.contains(&0) {
-        return Err(ToolError::new(format!(
+    let size = size.max(bytes.len() as u64);
+    match image {
+        Some(format) if size > limit => Err(ToolError::new(format!(
+            "{path} is a {} image of {}, more than the {} read_file returns. Make a smaller copy on the server and read that, or use download.",
+            format.name(),
+            format_size(size),
+            format_size(limit)
+        ))),
+        Some(format) => Ok(Content::Image(format, bytes)),
+        None if size > limit => Err(ToolError::new(format!(
+            "{path} is larger than {}, too large to read as text; use download, or exec with head, tail or grep.",
+            format_size(limit)
+        ))),
+        None if bytes.contains(&0) => Err(ToolError::new(format!(
             "{path} is a binary file; use download to copy it."
-        )));
+        ))),
+        None => String::from_utf8(bytes).map(Content::Text).map_err(|_| {
+            ToolError::new(format!(
+                "{path} is not UTF-8 text; use download to copy it, or exec to inspect it."
+            ))
+        }),
     }
-    String::from_utf8(bytes).map_err(|_| {
-        ToolError::new(format!(
-            "{path} is not UTF-8 text; use download to copy it, or exec to inspect it."
-        ))
-    })
 }
 
 /// Overwrite a remote file's content in place, creating it when it does not exist. Writing in
@@ -338,19 +411,46 @@ pub(crate) struct ReadRequest {
     pub(crate) limit: usize,
 }
 
-/// Read lines of a remote text file.
+/// What `read_file` returns.
+pub(crate) enum ReadOutcome {
+    Text(String),
+    /// An image, with a line that says which.
+    Image {
+        description: String,
+        format: ImageFormat,
+        bytes: Vec<u8>,
+    },
+}
+
+/// Read lines of a remote text file, or a remote image.
 pub(crate) async fn read_file(
     state: &SftpState,
     session: &SftpSession,
     request: ReadRequest,
     cancel: &CancellationToken,
-) -> Result<String, ToolError> {
+) -> Result<ReadOutcome, ToolError> {
     let path = remote_path(&request.path);
-    let text = {
+    let content = {
         let _reading = state.text_files.read().await;
         stop_if_canceled(cancel)?;
-        read_text(session, &path).await?
+        read_content(session, &path).await?
     };
+    match content {
+        Content::Text(text) => select_lines(&path, &text, &request).map(ReadOutcome::Text),
+        Content::Image(format, bytes) => Ok(ReadOutcome::Image {
+            description: format!(
+                "[{path}: {} image, {}]",
+                format.name(),
+                format_size(bytes.len() as u64)
+            ),
+            format,
+            bytes,
+        }),
+    }
+}
+
+/// The lines of `text`, the content of `path`, that `request` asks for.
+fn select_lines(path: &str, text: &str, request: &ReadRequest) -> Result<String, ToolError> {
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
     let total = lines.len();
     if total == 0 {
@@ -456,7 +556,9 @@ pub(crate) async fn edit_file(
         return Err(ToolError::new("old_string and new_string are the same."));
     }
     let _writing = state.text_files.write().await;
-    let text = read_text(session, &path).await?;
+    let Content::Text(text) = read_content(session, &path).await? else {
+        return Err(ToolError::new(format!("{path} is an image, not text.")));
+    };
     let mut old_string = Cow::Borrowed(request.old_string.as_str());
     let mut count = text.matches(old_string.as_ref()).count();
     // The carriage return of a `\r\n` line ending is invisible in what read_file returns, and some
@@ -1097,7 +1199,7 @@ pub(crate) async fn download(
                 )));
             }
             let (entries, skipped_special) = {
-                let lister = listing_session(handle, cancel).await?;
+                let (lister, _channel_use) = listing_session(handle, cancel).await?;
                 walk_remote(&lister, session, &source, cancel).await?
             };
             tally.skipped_special = skipped_special;
@@ -1233,8 +1335,8 @@ fn is_plain_name(name: &str) -> bool {
 async fn listing_session(
     handle: &SshHandle,
     cancel: &CancellationToken,
-) -> Result<RawSftpSession, ToolError> {
-    let stream = open_sftp_channel(handle, cancel).await?;
+) -> Result<(RawSftpSession, ChannelUse), ToolError> {
+    let (stream, channel_use) = open_sftp_channel(handle, cancel).await?;
     let session = RawSftpSession::new_with_config(stream, sftp_config());
     tokio::select! {
         started = session.init() => {
@@ -1242,7 +1344,7 @@ async fn listing_session(
         }
         () = cancel.cancelled() => return Err(canceled()),
     }
-    Ok(session)
+    Ok((session, channel_use))
 }
 
 /// The entries of one remote folder, except `.` and `..`, refusing more than `room` of them.

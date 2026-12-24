@@ -128,6 +128,19 @@ impl Connection {
         self.server_version.contains("OpenSSH")
     }
 
+    /// Whether the server says it runs Windows, as OpenSSH for Windows does in its version string.
+    pub(crate) fn is_windows(&self) -> bool {
+        self.server_version.contains("Windows")
+    }
+
+    /// What to say when the connection has ended without anyone here ending it.
+    fn ended(&self) -> String {
+        format!(
+            "The connection to {} has ended: the server closed it or stopped answering. Connect again.",
+            self.target.describe()
+        )
+    }
+
     /// End the connection and everything on it.
     async fn close(&self) {
         self.closed.cancel();
@@ -165,6 +178,7 @@ impl Connection {
             "Open for {}{idle}",
             format_duration(self.opened_at.elapsed())
         ));
+        lines.push(format!("Channels: {}", self.handle.describe_channels()));
         let shells = lock(&self.shells).describe();
         if shells.is_empty() {
             lines.push("Shells: none".to_owned());
@@ -244,10 +258,7 @@ impl Registry {
             connections.remove(token);
             drop(connections);
             connection.closed.cancel();
-            return Err(ToolError::new(format!(
-                "The connection to {} has ended: the server closed it or stopped answering. Connect again.",
-                connection.target.describe()
-            )));
+            return Err(ToolError::new(connection.ended()));
         }
         // Counted while the registry is locked, so the idle reaper, which decides under the same
         // lock, cannot close the connection between this lookup and its use.
@@ -255,6 +266,23 @@ impl Registry {
         drop(connections);
         connection.touch();
         Ok(ConnectionUse { connection })
+    }
+
+    /// Say that the connection `token` names has ended when a tool failed because of it. The
+    /// failure itself tells only what the tool was doing at the time.
+    pub(crate) fn explain<T>(
+        &self,
+        token: &str,
+        result: Result<T, ToolError>,
+    ) -> Result<T, ToolError> {
+        let ended = lock(&self.connections)
+            .get(token)
+            .filter(|connection| connection.handle.is_closed())
+            .map(|connection| connection.ended());
+        match (result, ended) {
+            (Err(error), Some(ended)) => Err(ToolError::new(format!("{ended} ({error})"))),
+            (result, _) => result,
+        }
     }
 
     fn insert(&self, connection: Arc<Connection>) {
@@ -768,7 +796,7 @@ pub(crate) async fn connect(
                 .map_err(|error| handshake_failure(&facts, &target, &error, legacy)),
         }
     };
-    let mut handle = tokio::time::timeout(request.connect_timeout, handshake)
+    let handshake = tokio::time::timeout(request.connect_timeout, handshake)
         .await
         .map_err(|_| {
             ToolError::new(format!(
@@ -777,7 +805,8 @@ pub(crate) async fn connect(
                 target.port,
                 format_duration(request.connect_timeout)
             ))
-        })??;
+        })?;
+    let mut handle = SshHandle::new(handshake?);
 
     let (host_key, verification, server_version) = {
         let facts = lock(&facts);

@@ -40,7 +40,7 @@ Logs go to stderr; set `RUST_LOG=debug` for more.
 | `connect`, `connection_status`, `disconnect` | Open, inspect and close connections. |
 | `exec` | Run one command; separate stdout and stderr, exact exit code. |
 | `shell_open`, `shell_run`, `shell_send`, `shell_read`, `shell_close` | Persistent shells. |
-| `read_file`, `write_file`, `edit_file` | Remote text files. |
+| `read_file`, `write_file`, `edit_file` | Remote text files; `read_file` also shows images. |
 | `upload`, `download` | Copy files and folders. |
 | `forward_local`, `forward_remote`, `forward_dynamic`, `forward_close` | Port forwarding. |
 

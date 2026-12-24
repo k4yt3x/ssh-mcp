@@ -19,10 +19,11 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     client::{
-        CLOSE_TIMEOUT, REQUEST_TIMEOUT, RemoteForwardTarget, RemoteForwardTargets, SshHandle,
+        CLOSE_TIMEOUT, REQUEST_TIMEOUT, RemoteForwardTargets, ServeForwarded, SshHandle,
         best_effort, bounded,
     },
     output::{ToolError, format_duration, lock},
+    relay::{self, Backlog},
 };
 
 /// How long a SOCKS client has to finish its handshake.
@@ -47,6 +48,8 @@ fn canceled() -> ToolError {
 pub(crate) struct ForwardTable {
     last_number: u32,
     forwards: BTreeMap<u32, Forward>,
+    /// What all of them hold in memory.
+    backlog: Arc<Backlog>,
 }
 
 impl ForwardTable {
@@ -145,15 +148,15 @@ async fn open_direct_channel(
 /// Carry one accepted connection through a `direct-tcpip` channel to `host:port`.
 async fn carry_through_server(
     handle: &SshHandle,
-    mut socket: TcpStream,
+    socket: TcpStream,
     peer: SocketAddr,
     host: &str,
     port: u16,
+    backlog: &Backlog,
 ) {
     match open_direct_channel(handle, peer, host, port).await {
         Ok(channel) => {
-            let mut stream = channel.into_stream();
-            if let Err(error) = tokio::io::copy_bidirectional(&mut socket, &mut stream).await {
+            if let Err(error) = relay::carry(channel, async { Ok(socket) }, backlog).await {
                 tracing::debug!("forwarded connection to {host}:{port} ended: {error}");
             }
         }
@@ -179,11 +182,14 @@ pub(crate) async fn open_local(
     let stop = connection_closed.child_token();
     let task = spawn_accept_loop(listener, port, stop.clone(), {
         let remote_host = remote_host.clone();
+        let backlog = Arc::clone(&lock(table).backlog);
         move |socket, peer| {
             let handle = Arc::clone(&handle);
             let remote_host = remote_host.clone();
+            let backlog = Arc::clone(&backlog);
             async move {
-                carry_through_server(&handle, socket, peer, &remote_host, remote_port).await;
+                carry_through_server(&handle, socket, peer, &remote_host, remote_port, &backlog)
+                    .await;
             }
         }
     });
@@ -209,6 +215,20 @@ pub(crate) struct RemoteForwardRequest {
     pub(crate) local_host: String,
     /// The port on `local_host`.
     pub(crate) local_port: u16,
+}
+
+/// What takes each connection the server forwards back and carries it to `host:port` from this
+/// machine.
+fn carry_from_server(host: String, port: u16, backlog: Arc<Backlog>) -> ServeForwarded {
+    Arc::new(move |channel| {
+        let (host, backlog) = (host.clone(), Arc::clone(&backlog));
+        tokio::spawn(async move {
+            let connect = TcpStream::connect((host.as_str(), port));
+            if let Err(error) = relay::carry(channel, connect, &backlog).await {
+                tracing::debug!("remote forward to {host}:{port} ended: {error}");
+            }
+        });
+    })
 }
 
 /// Start a remote forward: connections to the requested port on the server reach
@@ -272,14 +292,16 @@ pub(crate) async fn open_remote(
     }
     // The server names only the port when it forwards a connection, so two forwards on one port
     // (on different addresses) could not be told apart.
+    let serve = carry_from_server(
+        local_host.clone(),
+        local_port,
+        Arc::clone(&lock(table).backlog),
+    );
     let taken = {
         let mut targets = lock(targets);
         let taken = targets.contains_key(&port);
         if !taken {
-            targets.insert(port, RemoteForwardTarget {
-                host: local_host.clone(),
-                port: local_port,
-            });
+            targets.insert(port, serve);
         }
         taken
     };
@@ -319,10 +341,14 @@ pub(crate) async fn open_dynamic(
         return Err(canceled());
     }
     let stop = connection_closed.child_token();
-    let task = spawn_accept_loop(listener, port, stop.clone(), move |socket, peer| {
-        let handle = Arc::clone(&handle);
-        async move {
-            serve_socks_client(&handle, socket, peer).await;
+    let task = spawn_accept_loop(listener, port, stop.clone(), {
+        let backlog = Arc::clone(&lock(table).backlog);
+        move |socket, peer| {
+            let handle = Arc::clone(&handle);
+            let backlog = Arc::clone(&backlog);
+            async move {
+                serve_socks_client(&handle, socket, peer, &backlog).await;
+            }
         }
     });
     let number = lock(table).insert(Forward {
@@ -436,7 +462,12 @@ async fn send_socks_reply(socket: &mut TcpStream, code: u8) -> std::io::Result<(
     socket.write_all(&[5, code, 0, 1, 0, 0, 0, 0, 0, 0]).await
 }
 
-async fn serve_socks_client(handle: &SshHandle, mut socket: TcpStream, peer: SocketAddr) {
+async fn serve_socks_client(
+    handle: &SshHandle,
+    mut socket: TcpStream,
+    peer: SocketAddr,
+    backlog: &Backlog,
+) {
     let target =
         match tokio::time::timeout(SOCKS_HANDSHAKE_TIMEOUT, socks_handshake(&mut socket)).await {
             Ok(Ok(target)) => target,
@@ -482,12 +513,12 @@ async fn serve_socks_client(handle: &SshHandle, mut socket: TcpStream, peer: Soc
             return;
         }
     };
-    if let Err(error) = send_socks_reply(&mut socket, SOCKS_SUCCEEDED).await {
-        tracing::debug!("the SOCKS reply could not be sent: {error}");
-        return;
-    }
-    let mut stream = channel.into_stream();
-    if let Err(error) = tokio::io::copy_bidirectional(&mut socket, &mut stream).await {
+    // The target may speak first, so its data is taken in while the reply is sent.
+    let accept = async {
+        send_socks_reply(&mut socket, SOCKS_SUCCEEDED).await?;
+        Ok(socket)
+    };
+    if let Err(error) = relay::carry(channel, accept, backlog).await {
         tracing::debug!("proxied connection to {host}:{port} ended: {error}");
     }
 }

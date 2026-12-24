@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-24
+
+### Added
+
+- `shell_run` works in `cmd.exe` and PowerShell on Windows servers.
+- `read_file` returns PNG, JPEG, GIF and WebP files as images.
+- `shell_read` can skip to the latest output, or reread the last command's, with `from`.
+- `connection_status` counts the channels in use, which servers limit.
+
+### Changed
+
+- A finished command's result shows the start and end of its output, apart from older output.
+- Shell results say why a wait ended and what `until` matched, which is never the typed text's echo.
+
+### Fixed
+
+- Windows shells keep line breaks, show typed text once, and take a newline as enter.
+- A command stopped at its timeout on a Windows server no longer reports exit code 0.
+- A forwarded connection nobody reads no longer stalls everything else on the SSH connection.
+- Results say when the connection ended under a call, or when the server allows no more channels.
+- Programs that query the terminal at startup, such as nvim, get an answer.
+- REPLs that redraw their input line, such as Python 3.13's, show it once.
+
 ## [0.1.1] - 2026-11-08
 
 ### Changed
@@ -49,6 +72,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - SFTP tools to read, write, edit, upload and download files; `--disable-sftp` removes them.
 - Local, remote and dynamic (SOCKS5) port forwarding, each enabled by its own flag.
 
-[Unreleased]: https://github.com/k4yt3x/ssh-mcp/compare/0.1.1...HEAD
+[Unreleased]: https://github.com/k4yt3x/ssh-mcp/compare/0.2.0...HEAD
+[0.2.0]: https://github.com/k4yt3x/ssh-mcp/compare/0.1.1...0.2.0
 [0.1.1]: https://github.com/k4yt3x/ssh-mcp/compare/0.1.0...0.1.1
 [0.1.0]: https://github.com/k4yt3x/ssh-mcp/releases/tag/0.1.0

@@ -2105,9 +2105,10 @@ dependencies = [
 
 [[package]]
 name = "ssh-mcp"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
+ "base64",
  "clap",
  "getrandom 0.4.3",
  "hmac",

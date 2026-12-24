@@ -77,8 +77,9 @@ agent's facts (keys, passwords, expected host keys) arrive as tool arguments.
 
 - No `mod.rs`. Use `src/some_module.rs`; a module's tests may live in `src/some_module/tests.rs`.
 - Module imports form a graph with no cycles: `server` uses everything; `connection` uses `client`,
-  `host_key`, `shell`, `forward`, `sftp` and `paths`; `exec`, `shell`, `forward` and `sftp` use
-  `client`; `client` uses `host_key`; any module may use `paths`, which uses only `output`, and
+  `host_key`, `shell`, `forward`, `sftp` and `paths`; `exec`, `shell`, `forward`, `relay` and `sftp`
+  use `client`; `forward` uses `relay`; `shell` uses `managed` and `terminal`, which use no other
+  module; `client` uses `host_key`; any module may use `paths`, which uses only `output`, and
   `output`, which uses no other module. Helpers several modules share (locking, random hex, signal
   names) live in `output`.
 - Never hand-wrap comments. One line per paragraph; `cargo +nightly fmt` wraps them.
@@ -130,6 +131,10 @@ These are the owner's decisions. Do not re-raise them without new facts.
 - **Port forwarding is off by default,** each kind behind its own flag. Local listeners bind
   127.0.0.1 only.
 - **Harness-neutral.** Nothing may depend on one MCP client; meka is one user among several.
+- **Only SSH.** It is a simple tool that does what an SSH client does: connect, run, type, copy,
+  forward. A feature, default or limit is chosen for that, never to suit one client or one kind of
+  work. What the remote system can do itself through `exec`, such as keeping a job running after the
+  connection ends, stays out.
 
 ## Tool text
 
@@ -157,6 +162,23 @@ stalled connection would otherwise hold a call forever. `client::bounded` and
 `client::best_effort` wrap the sends. The file tools call `sftp::stop_if_canceled` before every
 change they make, so a canceled transfer or write stops at the next file, folder or rename, and the
 forward tools check before they keep a forward open.
+
+## Shells on Windows
+
+A Windows server's console sends its screen, not what programs print: it moves the cursor instead of
+ending lines, and escape sequences it passes through overtake the text before them. So `terminal`
+rebuilds the lines from an emulated screen, and a shell is recognized by a prompt that is visible
+text. `shell/console` turns those lines into the output and markers a POSIX shell prints, so only
+how a command is typed differs after it. cmd.exe prints its prompt for each command of a `for` loop
+too, which is why the prompt carries the number of the command it reports on. No CI job runs these
+shells: after changing them, check against a real Windows server.
+
+## Forwarded connections
+
+russh gives the server more window as data arrives, not as it is read, and stops reading the whole
+connection while one channel's queue is full. Whatever reads a channel must therefore never wait on
+anything else, such as a local socket or typing into the shell. `relay` keeps what a local end has
+not read, within a bound.
 
 ## Tests
 
